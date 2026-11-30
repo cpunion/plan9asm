@@ -1,0 +1,25 @@
+name: ISA runner capabilities
+
+on: pull_request
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: ISA probe (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Execute ISA probes
+        shell: bash
+        run: |
+          set -o pipefail
+          lscpu
+          cc -std=gnu11 -O2 -Wall -Wextra -Werror testdata/conformance/isa-runner-probe.c -o "$RUNNER_TEMP/isa-probe"
+          "$RUNNER_TEMP/isa-probe" | tee "$RUNNER_TEMP/isa-probe.txt"
+          cat "$RUNNER_TEMP/isa-probe.txt" >> "$GITHUB_STEP_SUMMARY"
