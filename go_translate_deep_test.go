@@ -43,6 +43,8 @@ func TestGoTranslateHelperCoverage(t *testing.T) {
 	}{
 		{"name+8", "name", 8, false, ""},
 		{"name-4", "name", -4, false, ""},
+		{"·symtbl+(4+4)", "·symtbl", 8, false, ""},
+		{"·symtbl+4*2", "·symtbl", 8, false, ""},
 		{"plain", "plain", 0, false, ""},
 		{"target<>(SB)", "target<>", 0, false, "CALL"},
 	} {
@@ -134,7 +136,8 @@ func TestGoTranslateTypeCoverage(t *testing.T) {
 		{named, "amd64", I32, true},
 		{alias, "arm64", I64, true},
 		{types.Typ[types.Complex64], "amd64", "", false},
-		{types.NewStruct(nil, nil), "amd64", "", false},
+		{types.NewStruct(nil, nil), "amd64", LLVMType("[0 x i8]"), true},
+		{types.NewStruct([]*types.Var{types.NewVar(token.NoPos, nil, "x", types.Typ[types.Int])}, nil), "amd64", LLVMType("{ i64 }"), true},
 	} {
 		got, err := goLLVMTypeForType(tc.typ, tc.goarch)
 		if (err == nil) != tc.ok || got != tc.want {
@@ -161,11 +164,11 @@ func TestGoTranslateTypeCoverage(t *testing.T) {
 		types.NewVar(token.NoPos, nil, "n", types.Typ[types.Int32]),
 	)
 	sz := types.SizesFor("gc", "arm64")
-	args, slots, next, err := goLLVMArgsAndFrameSlotsForTuple(tup, "arm64", sz, 8, false)
+	args, slots, next, err := goLLVMArgsAndFrameSlotsForTuple(tup, "arm64", sz, sz, 8, false)
 	if err != nil || len(args) != 3 || len(slots) != 6 || next <= 8 {
 		t.Fatalf("goLLVMArgsAndFrameSlotsForTuple(flat=false) = (%v, %v, %d, %v)", args, slots, next, err)
 	}
-	args, slots, next, err = goLLVMArgsAndFrameSlotsForTuple(tup, "arm64", sz, 8, true)
+	args, slots, next, err = goLLVMArgsAndFrameSlotsForTuple(tup, "arm64", sz, sz, 8, true)
 	if err != nil || len(args) != 6 || len(slots) != 6 || next <= 8 {
 		t.Fatalf("goLLVMArgsAndFrameSlotsForTuple(flat=true) = (%v, %v, %d, %v)", args, slots, next, err)
 	}
@@ -190,16 +193,18 @@ func cmp(a, b int) int { return a }
 `)
 	scope := pkg.Types.Scope()
 	plain := scope.Lookup("Plain").(*types.Func)
-	sig, err := goFuncSigForDeclaredFunc("test/pkg.Plain", plain, "arm64", types.SizesFor("gc", "arm64"), true)
+	sz := types.SizesFor("gc", "arm64")
+	sig, err := goFuncSigForDeclaredFunc("test/pkg.Plain", plain, "arm64", sz, sz, true)
 	if err != nil || sig.Ret == Void || len(sig.Frame.Params) == 0 || len(sig.Frame.Results) == 0 {
 		t.Fatalf("goFuncSigForDeclaredFunc(Plain) = (%v, %v)", sig, err)
 	}
 	variadic := scope.Lookup("Variadic").(*types.Func)
-	if _, err := goFuncSigForDeclaredFunc("test/pkg.Variadic", variadic, "amd64", types.SizesFor("gc", "amd64"), false); err == nil {
+	sz = types.SizesFor("gc", "amd64")
+	if _, err := goFuncSigForDeclaredFunc("test/pkg.Variadic", variadic, "amd64", sz, sz, false); err == nil {
 		t.Fatalf("goFuncSigForDeclaredFunc(Variadic) unexpectedly succeeded")
 	}
 	named := scope.Lookup("S").Type().(*types.Named)
-	if _, err := goFuncSigForDeclaredFunc("test/pkg.Method", named.Method(0), "amd64", types.SizesFor("gc", "amd64"), false); err == nil {
+	if _, err := goFuncSigForDeclaredFunc("test/pkg.Method", named.Method(0), "amd64", sz, sz, false); err == nil {
 		t.Fatalf("goFuncSigForDeclaredFunc(Method) unexpectedly succeeded")
 	}
 
@@ -211,7 +216,7 @@ func cmp(a, b int) int { return a }
 			{Sym: "localtarget<>"},
 		},
 	}
-	sigs, err := goSigsForAsmFile(pkg, file, testResolveSym("test/pkg"), "arm64", func(resolved string) (FuncSig, bool) {
+	sigs, err := goSigsForAsmFile(pkg, file, testResolveSym("test/pkg"), "arm64", nil, nil, func(resolved string) (FuncSig, bool) {
 		if resolved == "test/pkg.localhelper" {
 			return FuncSig{Name: resolved, Args: []LLVMType{I64}, Ret: I64}, true
 		}
@@ -220,10 +225,13 @@ func cmp(a, b int) int { return a }
 	if err != nil {
 		t.Fatalf("goSigsForAsmFile() error = %v", err)
 	}
-	for _, want := range []string{"test/pkg.Plain", "runtime.cmp", "test/pkg.localhelper", "test/pkg.localtarget"} {
+	for _, want := range []string{"test/pkg.Plain", "runtime.cmp", "test/pkg.localhelper"} {
 		if _, ok := sigs[want]; !ok {
 			t.Fatalf("missing signature %q", want)
 		}
+	}
+	if _, ok := sigs["test/pkg.localtarget"]; ok {
+		t.Fatalf("ARM64 private tail target<> should defer to BindGoARM64ABI0TailDeclarations")
 	}
 	if _, ok := sigs["test/pkg.undeclared_call"]; ok {
 		t.Fatalf("ordinary unresolved CALL unexpectedly received a synthesized signature")
@@ -281,7 +289,7 @@ var helper int
 	if err := nilLocalBuilder.addDeclaredFuncSigs(&File{Funcs: []Func{{Sym: "missing_local<>"}}}); err != nil {
 		t.Fatalf("addDeclaredFuncSigs(local with nil map) error = %v", err)
 	}
-	if _, err := goSigsForAsmFile(pkg, file, testResolveSym("test/pkg"), "madeup", nil); err == nil {
+	if _, err := goSigsForAsmFile(pkg, file, testResolveSym("test/pkg"), "madeup", nil, nil, nil); err == nil {
 		t.Fatalf("goSigsForAsmFile(madeup) unexpectedly succeeded")
 	}
 }
@@ -347,19 +355,38 @@ func TestTranslateGoModuleUndeclaredLocalTrampoline(t *testing.T) {
 	pkg := mustGoPackage(t, "test/pkg", `package testpkg
 func F() {}
 `)
-	tr, err := TranslateGoModule(pkg, []byte(`TEXT local_trampoline<>(SB),NOSPLIT,$0-0
+	_, err := TranslateGoModule(pkg, []byte(`TEXT local_trampoline<>(SB),NOSPLIT,$0-0
 JMP external_symbol(SB)
 `), GoModuleOptions{
 		GOARCH:       "arm64",
 		TargetTriple: "aarch64-unknown-linux-gnu",
 		ResolveSym:   testResolveSym("test/pkg"),
 	})
-	if err != nil {
-		t.Fatalf("TranslateGoModule(undeclared local trampoline) error = %v", err)
+	if err == nil || !strings.Contains(err.Error(), "missing signature for file-local assembly") {
+		t.Fatalf("undeclared trampoline must not receive a guessed void signature: %v", err)
 	}
-	defer tr.Module.Dispose()
-	sig, ok := tr.Signatures["test/pkg.local_trampoline"]
-	if !ok || sig.Ret != Void || len(sig.Args) != 0 {
-		t.Fatalf("local trampoline signature = %#v, want void()", sig)
+}
+
+func TestGoModuleValidatesOnlyKeptFrames(t *testing.T) {
+	pkg := mustGoPackage(t, "test/pkg", "package testpkg\nfunc F(a uint64) uint64\nfunc Other()\n")
+	for _, body := range []string{"MOVD caller-8(FP), R1", "MOVD MISSING(R2), R1"} {
+		for _, expanded := range []bool{false, true} {
+			src := []byte("TEXT ·F(SB),4,$0-16\nMOVD a(FP),R1\nMOVD R1,ret+8(FP)\nRET\nTEXT ·Other(SB),4,$0-0\n" + body + "\nRET\n")
+			opt := GoModuleOptions{GOARCH: "arm64", GOOS: "linux", TargetTriple: "aarch64-unknown-linux-gnu", ResolveSym: testResolveSym("test/pkg"), SourcePreprocessed: expanded}
+			if tr, err := TranslateGoModule(pkg, src, opt); err == nil {
+				tr.Module.Dispose()
+				t.Fatalf("accepted %s (expanded=%v)", body, expanded)
+			}
+			opt.KeepFunc = func(raw, resolved string) bool { return resolved == "test/pkg.F" }
+			tr, err := TranslateGoModule(pkg, src, opt)
+			if err != nil {
+				t.Fatalf("filtered %s (expanded=%v): %v", body, expanded, err)
+			}
+			ir := tr.Module.String()
+			tr.Module.Dispose()
+			if strings.Contains(ir, "Other") || !strings.Contains(ir, "test/pkg.F") {
+				t.Fatalf("filtered module = %s", ir)
+			}
+		}
 	}
 }
