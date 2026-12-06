@@ -18,19 +18,29 @@ Plan 9 assembly parser and LLVM IR translator, extracted as an independent modul
 
 ## Current status
 
-- Library parser/lowering targets: `386`, `amd64`, `arm64`.
+- Library parser/lowering targets: `386`, `amd64`, `arm`, `arm64`, `wasm`.
 - Tool targets (`cmd/plan9asmll -all-targets`):
   - `darwin/amd64`, `darwin/arm64`
-  - `linux/amd64`, `linux/arm64`, `linux/386`
-  - `windows/amd64`, `windows/arm64`, `windows/386`
+  - `linux/386`, `linux/amd64`, `linux/arm`, `linux/arm64`
+  - `windows/386`, `windows/amd64`, `windows/arm64`
+  - `js/wasm`, `wasip1/wasm`
+- The package-oriented `cmd/plan9asm` and coverage-oriented
+  `cmd/plan9asmscan` support the same five Plan 9 assembly architectures.
 - `386` currently reuses the x86 lowering path from `amd64` backend logic.
 - `arm64` does not include `arm` (32-bit). They are separate architectures.
+- Instruction coverage is tracked for all five LLGo Plan 9 assembly GOARCH
+  targets by architecture, level, family, opcode, and operand form against Go's
+  official opcode/encoder sources, positive GOROOT assembly, and executable
+  real-world regressions. See
+  [Plan 9 assembly instruction coverage](doc/plan9asm-corpus.md).
 
 ## LLVM backend
 
+- LLVM 22 is the only supported object-code toolchain; LLVM 23 and older
+  releases are intentionally rejected instead of used as fallbacks.
 - `TranslateModule` builds an in-memory `llvm.Module` (`github.com/xgo-dev/llvm`).
 - `Translate` keeps compatibility and returns textual IR from that module.
-- Root module dependency stays small (`goplus/llvm`).
+- Root module dependencies stay small (`github.com/xgo-dev/llvm` and `golang.org/x/arch`).
 - `golang.org/x/tools/go/packages` is used only in `cmd/plan9asmll` submodule.
 - `cmd/plan9asm` does not depend on `llgo/internal/build` or `llgo/internal/packages`.
 
@@ -40,9 +50,40 @@ Plan 9 assembly parser and LLVM IR translator, extracted as an independent modul
 go test ./...
 ```
 
-Some tests require local LLVM/Clang tools (`llc`, `clang`) and skip when unavailable.
+Some tests require local LLVM 22 tools (`llc`, `clang`) and skip when unavailable.
+
+The executable cases under `testdata/conformance` use the native Go
+assembler as an oracle, then compile and run the same assembly through
+plan9asm/LLVM. Run them with:
+
+```bash
+go test . -run 'Test.*Conformance'
+```
+
+The separate cross-version instruction coverage gate compares Go's assembler
+corpus and encoder forms against the checked-in baseline:
+
+```bash
+scripts/check-go-asm-coverage.sh
+```
+
+On a Linux/amd64 host with the Debian cross GCC toolchains and QEMU user-mode
+emulators installed, run the cross-architecture link and execution smoke test:
+
+```bash
+PLAN9ASM_CROSS_EXEC=1 go test . -run '^TestCrossLinuxRuntimeMatrix$' -count=1 -v
+```
 
 ## `cmd/plan9asmll` usage
+
+The native-target CLIs report caller-frame accesses that require the original
+Go stack. A mixed build can pass `-external=amd64:runtime.debugCallV2`
+to keep an external declaration for that function. Each comma-separated name
+can be qualified by GOARCH or GOOS/GOARCH. Linking a call requires a provider
+matching the LLVM declaration and its calling convention. The stdlib object
+gate reports declaration-only modules separately and verifies the corresponding
+native assembly definitions in the target Go archives.
+
 
 Show flags:
 
@@ -100,7 +141,8 @@ go run -C cmd/plan9asmll . \
 ## Notes
 
 - The stdlib asm corpus depends on your local Go toolchain version (`go tool dist list`, `GOROOT` content).
-- If `-compile` is enabled, `llc` must be discoverable in `PATH` or set via `-llc`.
+- If `-compile` is enabled, LLVM 22's `llc-22` (or a version-verified `llc`)
+  must be discoverable in `PATH` or set via `-llc`.
 - Design notes and migration details are in `doc/llvm-module-migration.md`.
 
 ## `cmd/plan9asm` usage
@@ -130,3 +172,20 @@ go run -C cmd/plan9asm . transpile \
   -o /tmp/file.ll \
   -goos=linux -goarch=amd64
 ```
+
+## Native Darwin/ARM64 assembly
+
+`TranslateNativeARM64Source` emits native assembly directly from a bounded Plan 9
+subset for raw callbacks and trampolines. It preserves explicitly written register
+interfaces without synthesizing LLVM function signatures or using Go assembler
+objects. The driver invokes the native assembler, binds the returned DATA globals,
+and supplies imported symbols and library link arguments.
+
+`ForeignARM64Functions` is a routing hint for files containing only local TEXT;
+it does not establish a C ABI. Unsupported frames, flags, instructions, operands,
+and references produce errors. Go-declared functions retain typed LLVM translation;
+unresolved local signatures require explicit metadata instead of a `void()` guess.
+
+See [the native backend contract](doc/native-arm64.md) for the exact source,
+instruction, data and runtime boundaries. The former `TranslateNativeARM64Object`
+API has been removed; callers pass source to `TranslateNativeARM64Source` instead.

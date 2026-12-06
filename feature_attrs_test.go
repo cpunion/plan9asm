@@ -105,3 +105,24 @@ func TestFeatureAttrRegistry(t *testing.T) {
 		t.Fatalf("emit(empty) = %q", empty.String())
 	}
 }
+
+func TestInferARMVFPFeatureFromRuntimeSaveRestore(t *testing.T) {
+	fn := Func{Instrs: []Instr{
+		{Op: "MOVW", Args: []Operand{{Kind: OpIdent, Ident: "FPCR"}, {Kind: OpReg, Reg: Reg("R0")}}},
+		{Op: "MOVD", Args: []Operand{{Kind: OpReg, Reg: Reg("F0")}, {Kind: OpMem}}},
+	}}
+	if got := inferFuncTargetFeaturesForGOARCH(ArchARM, "arm", fn); got != "+vfp2" {
+		t.Fatalf("ARM runtime VFP feature = %q, want +vfp2", got)
+	}
+}
+
+func TestRequiredFeaturesMergeWithExplicitAttrs(t *testing.T) {
+	r := newFeatureAttrRegistry()
+	attrs, err := r.merge(`noinline "target-features"="+avx,+crc32"`, inferFuncTargetFeatures(ArchAMD64, Func{Instrs: []Instr{{Op: "CRC32L"}}}))
+	if err != nil || attrs != `noinline "target-features"="+avx,+crc32,+sse4.2"` {
+		t.Fatalf("merged attrs = %q, %v", attrs, err)
+	}
+	if _, err = r.merge(`"target-features"="-sve"`, "+sve,+sve2"); err == nil {
+		t.Fatal("accepted explicitly disabled required SVE")
+	}
+}
